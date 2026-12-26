@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -39,6 +40,7 @@ CONFIG_PATH = os.path.join(HERE, "config.ini")
 WORDS_PATH = os.path.join(HERE, "words.txt")
 HISTORY_PATH = os.path.join(HERE, "history.txt")
 LOG_PATH = os.path.join(HERE, "voice-typer.log")
+KEY_PATH = os.path.join(HERE, "api-key.dat")
 RATE = 16000  # Whisper works at 16 kHz mono
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -86,6 +88,76 @@ def _list(value):
     return out
 
 
+def write_atomic(path, data):
+    """Write to a temporary file, then swap it in: a crash or power cut in the
+    middle can never leave a half-written (broken) file behind."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+# ---- API key protection: Windows DPAPI (only this Windows user can decrypt) ----
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.c_void_p)]
+
+
+crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+for _fn in (crypt32.CryptProtectData, crypt32.CryptUnprotectData):
+    _fn.argtypes = (ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.POINTER(DATA_BLOB),
+                    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB))
+    _fn.restype = wintypes.BOOL
+kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+kernel32.LocalFree.restype = ctypes.c_void_p
+DPAPI_ENTROPY = b"voice-typer/groq-api-key"
+
+
+def dpapi(data, protect):
+    src = ctypes.create_string_buffer(data, len(data))
+    ent = ctypes.create_string_buffer(DPAPI_ENTROPY, len(DPAPI_ENTROPY))
+    blob_in = DATA_BLOB(len(data), ctypes.cast(src, ctypes.c_void_p))
+    blob_ent = DATA_BLOB(len(DPAPI_ENTROPY), ctypes.cast(ent, ctypes.c_void_p))
+    blob_out = DATA_BLOB()
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    if not fn(ctypes.byref(blob_in), None, ctypes.byref(blob_ent), None, None,
+              0x1, ctypes.byref(blob_out)):  # 0x1 = never show a prompt
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        kernel32.LocalFree(blob_out.pbData)
+
+
+def api_key_from(config_path, plain):
+    """A key pasted into config.ini is encrypted into api-key.dat and removed
+    from config.ini; later starts read it back from api-key.dat."""
+    plain = plain.strip()
+    if plain:
+        if config_path == CONFIG_PATH:
+            try:
+                blob = dpapi(plain.encode("utf-8"), protect=True)
+                if dpapi(blob, protect=False).decode("utf-8") != plain:
+                    raise OSError("decryption check failed")
+                write_atomic(KEY_PATH, blob)
+                with open(config_path, encoding="utf-8-sig", newline="") as f:
+                    text = f.read()
+                text = re.sub(r"(?m)^([ \t]*api_key[ \t]*=)[^\r\n]*", r"\1", text, count=1)
+                write_atomic(config_path, text.encode("utf-8"))
+                log("API key moved from config.ini into api-key.dat (encrypted for this Windows user)")
+            except OSError as e:
+                log(f"could not encrypt the API key, it stays in config.ini: {e}")
+        return plain
+    if os.path.exists(KEY_PATH):
+        try:
+            with open(KEY_PATH, "rb") as f:
+                return dpapi(f.read(), protect=False).decode("utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            log(f"api-key.dat cannot be read by this Windows user ({e}) - paste the key into config.ini again")
+    return os.environ.get("VOICE_TYPER_API_KEY", "")
+
+
 def load_config(path=CONFIG_PATH):
     example = os.path.join(HERE, "config.example.ini")
     if not os.path.exists(path) and path == CONFIG_PATH and os.path.exists(example):
@@ -94,7 +166,10 @@ def load_config(path=CONFIG_PATH):
     if not os.path.exists(path):
         raise SystemExit(f"Config file not found: {path}")
     cp = configparser.ConfigParser(inline_comment_prefixes=("#",), interpolation=None)
-    cp.read(path, encoding="utf-8-sig")
+    try:
+        cp.read(path, encoding="utf-8-sig")
+    except (configparser.Error, UnicodeDecodeError) as e:
+        raise SystemExit(f"config.ini has a mistake, please fix it:\n{e}")
 
     def g(section, key, default=""):
         return cp.get(section, key, fallback=default).strip()
@@ -103,26 +178,48 @@ def load_config(path=CONFIG_PATH):
     if not stt_models:  # older config.ini with a single "model ="
         stt_models = _list(g("api", "model", "whisper-large-v3") + ", whisper-large-v3-turbo")
 
+    def num(section, key, default, cast=float, low=None, high=None):
+        raw = g(section, key)
+        try:
+            value = cast(raw) if raw else default
+        except ValueError:
+            log(f"config.ini: [{section}] {key} = {raw!r} is not a valid number, using {default}")
+            value = default
+        if low is not None:
+            value = max(low, value)
+        if high is not None:
+            value = min(high, value)
+        return value
+
+    base_url = g("api", "base_url", "https://api.groq.com/openai/v1").rstrip("/")
+    if not re.match(r"https://|http://(localhost|127\.0\.0\.1)[:/]", base_url + "/"):
+        raise SystemExit("config.ini: base_url must start with https:// "
+                         "(your key and voice must travel encrypted)")
+
     return {
-        "base_url": g("api", "base_url", "https://api.groq.com/openai/v1").rstrip("/"),
-        "api_key": g("api", "api_key") or os.environ.get("VOICE_TYPER_API_KEY", ""),
+        "base_url": base_url,
+        "api_key": api_key_from(path, g("api", "api_key")),
         "stt_models": stt_models,
         "language": g("api", "language", "fa"),
         "prompt": g("api", "prompt"),
         "proxy": g("api", "proxy"),
-        "timeout": float(g("api", "timeout", "30") or 30),
+        "timeout": num("api", "timeout", 30.0, float, 5, 300),
         "ai_enabled": _yes(g("ai", "enabled", "yes")),
         "ai_models": _list(g("ai", "models", "openai/gpt-oss-120b, openai/gpt-oss-20b")),
         "english_words": g("ai", "english_words", "persian").lower(),
-        "ai_min_words": int(g("ai", "min_words", "3") or 3),
+        "ai_min_words": num("ai", "min_words", 3, int, 0),
         "hotkey": g("hotkey", "key", "capslock").lower(),
-        "min_hold_ms": int(g("hotkey", "min_hold_ms", "250") or 250),
+        "min_hold_ms": num("hotkey", "min_hold_ms", 250, int, 0, 2000),
+        # Groq accepts up to 25 MB = about 13 minutes of 16 kHz audio
+        "max_seconds": num("hotkey", "max_seconds", 300, int, 10, 780),
         "method": g("output", "method", "type").lower(),
         "trailing_space": _yes(g("output", "trailing_space", "yes")),
         "save_history": _yes(g("output", "save_history", "yes")),
+        "history_days": num("output", "history_days", 30, int, 0),
+        "log_text": _yes(g("output", "log_text", "no")),
         "clean_audio": _yes(g("audio", "clean_audio", "yes")),
-        "silence_level": float(g("audio", "silence_level", "0.003") or 0.003),
-        "speech_contrast": float(g("audio", "speech_contrast", "2.0") or 2.0),
+        "silence_level": num("audio", "silence_level", 0.003, float, 0.0),
+        "speech_contrast": num("audio", "speech_contrast", 2.0, float, 1.0),
         "sounds": _yes(g("audio", "sounds", "yes")),
         "pause_music": _yes(g("audio", "pause_music", "yes")),
         "device": g("audio", "device"),
@@ -170,6 +267,22 @@ def apply_replacements(text, replacements):
     for wrong, right in replacements:
         text = re.sub(r"(?<!\w)" + re.escape(wrong) + r"(?!\w)", lambda _m: right, text)
     return text
+
+
+_KEEP_FORMAT = {"\u200c", "\u200d", "\u200e", "\u200f"}  # نیم‌فاصله (ZWNJ), ZWJ, LRM, RLM
+
+
+def sanitize_text(text):
+    """Only printable text gets typed: no control characters (Enter, Tab, Esc
+    could send a chat message or trigger a shortcut) and no invisible
+    direction overrides that could disguise what was typed."""
+    out = []
+    for ch in text:
+        if ch.isspace():
+            out.append(" ")  # Enter / Tab become a plain space, words stay apart
+        elif ch in _KEEP_FORMAT or unicodedata.category(ch) not in ("Cc", "Cf", "Co", "Cs", "Cn"):
+            out.append(ch)
+    return " ".join("".join(out).split())
 
 
 def whisper_prompt(cfg, vocab):
@@ -290,6 +403,19 @@ class Recorder:
     def start(self):
         self.chunks = []
         try:
+            self._open()
+        except Exception as first:
+            # A microphone plugged in / out since start: refresh the device list once.
+            log(f"   microphone did not open ({first}); looking for devices again")
+            try:
+                self.sd._terminate()
+                self.sd._initialize()
+            except Exception:
+                pass
+            self._open()
+
+    def _open(self):
+        try:
             self.rate = RATE
             self.stream = self.sd.RawInputStream(
                 samplerate=RATE, channels=1, dtype="int16",
@@ -305,8 +431,15 @@ class Recorder:
     def stop(self):
         stream, self.stream = self.stream, None
         if stream is not None:
-            stream.stop()
-            stream.close()
+            try:
+                stream.stop()
+            except Exception as e:  # e.g. the microphone was unplugged while recording
+                log(f"   microphone stopped with an error: {e}")
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
         pcm = array.array("h", b"".join(self.chunks))
         if self.rate != RATE:
             pcm = resample(pcm, self.rate, RATE)
@@ -408,6 +541,19 @@ def api_post(cfg, opener, path, body, content_type):
         raise ApiError(f"No answer from the server: {e}")
 
 
+def api_post_retry(cfg, opener, path, body, content_type, attempts=2):
+    """One more try after a network hiccup (VPN reconnecting...) or a server error (5xx)."""
+    for attempt in range(attempts):
+        try:
+            return api_post(cfg, opener, path, body, content_type)
+        except ApiError as e:
+            if attempt + 1 < attempts and (e.status is None or e.status >= 500):
+                log(f"   {e} - trying once more")
+                time.sleep(1.5)
+                continue
+            raise
+
+
 def multipart(fields, wav_bytes):
     boundary = "----voicetyper" + uuid.uuid4().hex
     body = bytearray()
@@ -430,7 +576,7 @@ def transcribe(wav_bytes, cfg, opener, pool, prompt=""):
             fields["prompt"] = prompt
         body, ctype = multipart(fields, wav_bytes)
         try:
-            data, headers = api_post(cfg, opener, "/audio/transcriptions", body, ctype)
+            data, headers = api_post_retry(cfg, opener, "/audio/transcriptions", body, ctype)
         except ApiError as e:
             if e.status == 429:
                 pool.block(model, e.retry_after)
@@ -612,12 +758,25 @@ def get_clipboard_text():
         user32.CloseClipboard()
 
 
-def set_clipboard_text(text):
-    data = (text + "\0").encode("utf-16-le")
+user32.RegisterClipboardFormatW.argtypes = (wintypes.LPCWSTR,)
+user32.RegisterClipboardFormatW.restype = wintypes.UINT
+# Marks that keep dictated text out of Windows clipboard history (Win+V) and cloud sync
+PRIVATE_CLIPBOARD_FORMATS = ("ExcludeClipboardContentFromMonitorProcessing",
+                             "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")
+
+
+def _global_copy(data):
     handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
     ptr = kernel32.GlobalLock(handle)
     ctypes.memmove(ptr, data, len(data))
     kernel32.GlobalUnlock(handle)
+    return handle
+
+
+def set_clipboard_text(text, private=False):
+    handle = _global_copy((text + "\0").encode("utf-16-le"))
     if not _open_clipboard():
         kernel32.GlobalFree(handle)
         raise RuntimeError("clipboard is busy")
@@ -626,6 +785,11 @@ def set_clipboard_text(text):
         if not user32.SetClipboardData(CF_UNICODETEXT, handle):
             kernel32.GlobalFree(handle)
             raise ctypes.WinError(ctypes.get_last_error())
+        if private:
+            for name in PRIVATE_CLIPBOARD_FORMATS:
+                mark = _global_copy(b"\0\0\0\0")  # DWORD 0 = "no"
+                if not user32.SetClipboardData(user32.RegisterClipboardFormatW(name), mark):
+                    kernel32.GlobalFree(mark)
     finally:
         user32.CloseClipboard()
 
@@ -633,7 +797,7 @@ def set_clipboard_text(text):
 def paste_text(text):
     """Paste with Ctrl+V, then put the previous clipboard text back."""
     previous = get_clipboard_text()
-    set_clipboard_text(text)
+    set_clipboard_text(text, private=True)
     time.sleep(0.05)
     vk_ctrl, vk_v = 0x11, 0x56
     _send([_key_input(vk=vk_ctrl), _key_input(vk=vk_v),
@@ -649,6 +813,8 @@ def paste_text(text):
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_QUIT = 0x100, 0x101, 0x104, 0x105, 0x12
 LLKHF_INJECTED = 0x10
+WM_APP_REHOOK = 0x8000 + 1  # WM_APP + 1: "install the hook again"
+STUCK_KEY_GAP = 1.5  # seconds; longer than the slowest keyboard repeat delay (1 s)
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -681,26 +847,42 @@ class HotkeyHook(threading.Thread):
         self.ready = threading.Event()
         self.error = None
         self.thread_id = None
+        self.last_down = 0.0
         self._proc = HOOKPROC(self._callback)  # keep a reference
 
     def _callback(self, code, wparam, lparam):
-        if code == 0 and self.enabled:
-            kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-            if kb.vkCode == self.vk and not (kb.flags & LLKHF_INJECTED):
-                if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                    if not self.is_down:  # ignore auto-repeat
-                        self.is_down = True
-                        self.events.put(("down", time.monotonic()))
-                    return 1
-                if wparam in (WM_KEYUP, WM_SYSKEYUP) and self.is_down:
-                    self.is_down = False
-                    self.events.put(("up", time.monotonic()))
-                    return 1
+        try:
+            if code == 0 and self.enabled:
+                kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                if kb.vkCode == self.vk and not (kb.flags & LLKHF_INJECTED):
+                    now = time.monotonic()
+                    if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        # Auto-repeat sends a key-down at least every ~1 s while the key is
+                        # held. A longer gap means the key-up was lost (e.g. a UAC prompt
+                        # appeared while holding it): close that press and start a new one,
+                        # instead of ignoring the key forever.
+                        if self.is_down and now - self.last_down > STUCK_KEY_GAP:
+                            self.is_down = False
+                            self.events.put(("up", now))
+                        self.last_down = now
+                        if not self.is_down:
+                            self.is_down = True
+                            self.events.put(("down", now))
+                        return 1
+                    if wparam in (WM_KEYUP, WM_SYSKEYUP) and self.is_down:
+                        self.is_down = False
+                        self.events.put(("up", now))
+                        return 1
+        except Exception:
+            pass  # never let an error here block the keyboard
         return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def _install(self):
+        return user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
 
     def run(self):
         self.thread_id = kernel32.GetCurrentThreadId()
-        hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
+        hook = self._install()
         if not hook:
             self.error = ctypes.WinError(ctypes.get_last_error())
             self.ready.set()
@@ -708,9 +890,21 @@ class HotkeyHook(threading.Thread):
         self.ready.set()
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_APP_REHOOK and not msg.hwnd:
+                new = self._install()  # the new hook first, so no key press slips through
+                if new:
+                    user32.UnhookWindowsHookEx(hook)
+                    hook = new
+                continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
         user32.UnhookWindowsHookEx(hook)
+
+    def rehook(self):
+        """Windows silently removes a keyboard hook that answers too slowly;
+        installing it again from time to time keeps the hotkey alive."""
+        if self.thread_id:
+            user32.PostThreadMessageW(self.thread_id, WM_APP_REHOOK, 0, 0)
 
     def stop(self):
         if self.thread_id:
@@ -827,10 +1021,26 @@ def save_history(text):
         f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{text}\n")
 
 
+def prune_history(days):
+    """Removes history entries older than `days` days (0 = keep everything)."""
+    if days <= 0 or not os.path.exists(HISTORY_PATH):
+        return
+    cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400))
+    with open(HISTORY_PATH, encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    keep = [line for line in lines if not re.match(r"\d{4}-\d\d-\d\d", line) or line[:10] >= cutoff]
+    if len(keep) != len(lines):
+        write_atomic(HISTORY_PATH, "".join(keep).encode("utf-8"))
+        log(f"history: removed {len(lines) - len(keep)} entries older than {days} days")
+
+
 def open_file(path):
-    if not os.path.exists(path):
-        open(path, "a", encoding="utf-8").close()
-    os.startfile(path)
+    try:
+        if not os.path.exists(path):
+            open(path, "a", encoding="utf-8").close()
+        os.startfile(path)
+    except OSError as e:
+        log(f"could not open {path}: {e}")
 
 
 class App:
@@ -849,10 +1059,14 @@ class App:
         self.hook = HotkeyHook(self.vk, self.events)
         self.media = MediaPauser(cfg["min_hold_ms"])
         self.enabled = True
+        self.recording = False
+        self.pressed_at = 0.0
         self.state = "ready"
         self.icon = None
         self.icons = None
         self.last_notice = 0.0
+        self.last_failed = None  # last recording that could not be sent (memory only, never on disk)
+        self.last_prune = 0.0
         self.stopping = False
 
     # ---------- startup ----------
@@ -863,11 +1077,22 @@ class App:
             raise SystemExit(f"Could not install the keyboard hook: {self.hook.error}")
         threading.Thread(target=self.worker_loop, daemon=True).start()
         self.media.start()
+        self.prune()
         log(f"Voice Typer ready. Hold [{self.cfg['hotkey'].upper()}], speak, release. "
             f"speech: {', '.join(self.cfg['stt_models'])} | AI fix: "
             f"{', '.join(self.cfg['ai_models']) if self.cfg['ai_enabled'] else 'off'}")
         if not self.cfg["api_key"]:
             log("WARNING: no API key yet - put it in config.ini")
+
+    def prune(self):
+        """History cleanup at start and then at most once a day."""
+        if time.time() - self.last_prune < 86400:
+            return
+        self.last_prune = time.time()
+        try:
+            prune_history(self.cfg["history_days"])
+        except OSError as e:
+            log(f"history cleanup failed: {e}")
 
     # ---------- state shown in the tray ----------
     def set_state(self, state):
@@ -892,9 +1117,9 @@ class App:
         except Exception:
             pass
 
-    def notify(self, message):
-        log("   NOTICE: " + message)
-        if self.icon is not None and time.time() - self.last_notice > 20:
+    def notify(self, message, force=False):
+        log("   NOTICE: " + message.replace("\n", " "))
+        if self.icon is not None and (force or time.time() - self.last_notice > 20):
             self.last_notice = time.time()
             try:
                 self.icon.notify(message, "Voice Typer")
@@ -903,62 +1128,90 @@ class App:
 
     # ---------- keyboard events (one thread) ----------
     def control_loop(self):
-        recording = False
-        pressed_at = 0.0
+        last_rehook = time.monotonic()
         while not self.stopping:
             try:
                 kind, when = self.events.get(timeout=0.5)
             except queue.Empty:
-                continue
-            if kind == "toggle":
-                self.enabled = not self.enabled
-                self.hook.enabled = self.enabled
-                self.hook.is_down = False
-                if recording:
-                    self.recorder.stop()
-                    self.media.key_up()
-                    recording = False
-                    self.state = "ready"
-                beep("start" if self.enabled else "skip")
-                log("enabled" if self.enabled else "paused (the key works normally)")
-                self.refresh_icon()
-            elif kind == "reload":
-                self.reload()
-            elif kind == "down" and self.enabled:
-                pressed_at = when
-                try:
-                    self.recorder.start()
-                    recording = True
-                    if self.cfg["pause_music"]:
-                        self.media.key_down()
-                    beep("start")
-                    self.set_state("recording")
-                except Exception as e:
-                    beep("error")
-                    self.set_state("error")
-                    self.notify(f"Cannot open the microphone: {e}")
-            elif kind == "up" and recording:
-                pcm = self.recorder.stop()
-                self.media.key_up()  # music plays again right away
-                recording = False
-                if (when - pressed_at) * 1000 < self.cfg["min_hold_ms"]:
-                    tap_key(self.vk)  # a quick tap keeps the key's normal job
-                    self.set_state("working" if self.jobs.unfinished_tasks else "ready")
+                now = time.monotonic()
+                if self.recording and now - self.pressed_at > self.cfg["max_seconds"]:
+                    log(f"   recording reached {self.cfg['max_seconds']}s - sending it")
+                    kind, when = "up", now  # stuck key or very long speech: send what we have
+                elif not self.recording and now - last_rehook > 600:
+                    last_rehook = now
+                    self.hook.rehook()  # Windows can silently drop keyboard hooks; renew it
                     continue
-                beep("stop")
+                else:
+                    continue
+            try:
+                self.handle(kind, when)
+            except Exception:
+                log("error while handling a key event:\n" + traceback.format_exc())
+                self.reset_recording()
+
+    def reset_recording(self):
+        if self.recording:
+            self.recording = False
+            try:
+                self.recorder.stop()
+            except Exception:
+                pass
+            self.media.key_up()
+        self.set_state("ready")
+
+    def handle(self, kind, when):
+        if kind == "toggle":
+            self.enabled = not self.enabled
+            self.hook.enabled = self.enabled
+            self.hook.is_down = False
+            if self.recording:
+                self.reset_recording()
+            beep("start" if self.enabled else "skip")
+            log("enabled" if self.enabled else "paused (the key works normally)")
+            self.refresh_icon()
+        elif kind == "reload":
+            self.reload()
+        elif kind == "retry":
+            pcm, self.last_failed = self.last_failed, None
+            if pcm is not None:
                 self.set_state("working")
-                self.jobs.put(pcm)
+                self.jobs.put(("clipboard", pcm))
+        elif kind == "down" and self.enabled and not self.recording:
+            self.pressed_at = when
+            try:
+                self.recorder.start()
+            except Exception as e:
+                beep("error")
+                self.set_state("error")
+                self.notify(f"Cannot open the microphone: {e}")
+                return
+            self.recording = True
+            if self.cfg["pause_music"]:
+                self.media.key_down()
+            beep("start")
+            self.set_state("recording")
+        elif kind == "up" and self.recording:
+            self.recording = False
+            pcm = self.recorder.stop()
+            self.media.key_up()  # music plays again right away
+            if (when - self.pressed_at) * 1000 < self.cfg["min_hold_ms"]:
+                tap_key(self.vk)  # a quick tap keeps the key's normal job
+                self.set_state("working" if self.jobs.unfinished_tasks else "ready")
+                return
+            beep("stop")
+            self.set_state("working")
+            self.jobs.put(("type", pcm))
 
     def reload(self):
         global _sounds_on
         try:
             cfg = load_config()
         except SystemExit as e:
-            self.notify(str(e))
+            self.notify(str(e), force=True)
             return
         vk = VK_CODES.get(cfg["hotkey"])
         if vk is None:
-            self.notify(f"Unknown hotkey '{cfg['hotkey']}' in config.ini")
+            self.notify(f"Unknown hotkey '{cfg['hotkey']}' in config.ini", force=True)
             return
         self.cfg = cfg
         _sounds_on = cfg["sounds"]
@@ -969,15 +1222,15 @@ class App:
         self.media.delay = cfg["min_hold_ms"] / 1000.0
         self.recorder.device = _parse_device(cfg["device"])
         log("settings reloaded")
-        self.notify("تنظیمات دوباره خوانده شد")
+        self.notify("تنظیمات دوباره خوانده شد", force=True)
         self.refresh_icon()
 
     # ---------- speech -> text (another thread) ----------
     def worker_loop(self):
         while True:
-            pcm = self.jobs.get()
+            mode, pcm = self.jobs.get()
             try:
-                self.process(pcm)
+                self.process(pcm, mode)
             except Exception as e:
                 log(traceback.format_exc())
                 beep("error")
@@ -987,7 +1240,7 @@ class App:
                 if self.state == "working" and not self.jobs.unfinished_tasks:
                     self.set_state("ready")
 
-    def process(self, pcm):
+    def process(self, pcm, mode="type"):
         cfg = self.cfg
         seconds = len(pcm) / RATE
         speech, loudest, floor, audio = prepare_audio(pcm, cfg)
@@ -1003,28 +1256,42 @@ class App:
                                     whisper_prompt(cfg, vocab))
         except ApiError as e:
             beep("error")
-            self.notify(str(e))
+            self.last_failed = pcm
+            self.notify(f"{e}\nضبط نگه داشته شد؛ از منوی آیکون «ارسال دوباره‌ی آخرین ضبط» را بزنید.",
+                        force=True)
             return
         t1 = time.monotonic()
         if not raw:
             log(f"   (no text) {t1 - t0:.1f}s")
             return
         text, ai_model = ai_correct(raw, cfg, self.opener, self.ai_pool, vocab)
-        text = apply_replacements(text, replacements)
+        text = sanitize_text(apply_replacements(text, replacements))
+        if not text:
+            return
         t2 = time.monotonic()
         log(f"   {seconds:.1f}s audio | speech {t1 - t0:.1f}s ({model}) | "
-            f"fix {t2 - t1:.1f}s ({ai_model or '-'}) | left today: {self.stt_pool.summary()}")
-        if text != raw:
-            log(f"   raw : {raw}")
-        log(f"   text: {text}")
+            f"fix {t2 - t1:.1f}s ({ai_model or '-'}) | {len(text.split())} words | "
+            f"left today: {self.stt_pool.summary()}")
+        if cfg["log_text"]:  # off by default: the log should not hold what you said
+            if text != raw:
+                log(f"   raw : {raw}")
+            log(f"   text: {text}")
         if cfg["save_history"]:
-            save_history(text)
-        out = text + (" " if cfg["trailing_space"] else "")
+            try:
+                save_history(text)
+            except OSError as e:
+                log(f"   could not write history.txt: {e}")
+            self.prune()
         try:
-            (paste_text if cfg["method"] == "paste" else type_text)(out)
+            if mode == "clipboard":
+                set_clipboard_text(text, private=True)
+                self.notify("متن آماده است: جایی که می‌خواهید کلیک کنید و Ctrl+V بزنید.", force=True)
+            else:
+                out = text + (" " if cfg["trailing_space"] else "")
+                (paste_text if cfg["method"] == "paste" else type_text)(out)
         except Exception as e:
             beep("error")
-            self.notify(f"Could not type the text (it is in history.txt): {e}")
+            self.notify(f"Could not type the text (it is in history.txt): {e}", force=True)
 
     # ---------- front ends ----------
     def run_tray(self):
@@ -1034,6 +1301,8 @@ class App:
         menu = pystray.Menu(
             item("فعال (کلیک روی آیکون = روشن/خاموش)", lambda: self.events.put(("toggle", 0)),
                  checked=lambda _: self.enabled, default=True),
+            item("ارسال دوباره‌ی آخرین ضبط ناموفق", lambda: self.events.put(("retry", 0)),
+                 enabled=lambda _: self.last_failed is not None),
             item("تاریخچه‌ی متن‌ها", lambda: open_file(HISTORY_PATH)),
             item("کلمات من (words.txt)", lambda: open_file(WORDS_PATH)),
             item("تنظیمات (config.ini)", lambda: open_file(CONFIG_PATH)),
@@ -1124,7 +1393,10 @@ def selftest():
     hook.stop()
     hook.join(2)
     assert parse_duration("2h52m48s") == 10368 and parse_duration("14.5s") == 14.5
-    msg = "selftest OK: SendInput struct, keyboard hook"
+    secret = "test-" + uuid.uuid4().hex
+    assert dpapi(dpapi(secret.encode(), protect=True), protect=False).decode() == secret
+    assert sanitize_text("یک\r\nدو\tسه\u202eچهار\u200cها\x1b ") == "یک دو سهچهار\u200cها"
+    msg = "selftest OK: SendInput struct, keyboard hook, key encryption, text cleaning"
     try:
         make_icons()
         import pystray  # noqa: F401
@@ -1174,11 +1446,107 @@ def make_shortcuts(places="Desktop,Programs"):
                    env=env, check=True)
 
 
-def already_running():
+_HANDLES = []  # mutex / process handles that must stay open while the program runs
+ALREADY_RUNNING = "Voice Typer is already running - look for the microphone icon next to the clock."
+
+
+def already_running(name="Local\\VoiceTyperPersian"):
     kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
     kernel32.CreateMutexW.restype = wintypes.HANDLE
-    handle = kernel32.CreateMutexW(None, False, "Local\\VoiceTyperPersian")
-    return handle, ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    handle = kernel32.CreateMutexW(None, False, name)
+    exists = ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    _HANDLES.append(handle)
+    return exists
+
+
+def message(text, error=False):
+    """A message box when there is no console window, otherwise print."""
+    if sys.stdout is None:
+        user32.MessageBoxW(None, text, "Voice Typer", 0x10 if error else 0x40)
+    else:
+        print(text)
+
+
+def fatal(text):
+    """A problem the user has to fix (a mistake in config.ini, no keyboard hook...):
+    show it and stop for good - exit code 2 tells the supervisor not to restart."""
+    log("FATAL: " + text.replace("\n", " "))
+    message(text, error=True)
+    raise SystemExit(2)
+
+
+def supervise():
+    """Runs the real app as a child process and starts it again if it ever
+    crashes. Quitting from the tray menu (exit code 0) ends both."""
+    import subprocess
+    if already_running():
+        return message(ALREADY_RUNNING)
+    cmd = [sys.executable, os.path.abspath(__file__), "--child", str(os.getpid())]
+    crashes = []
+    while True:
+        code = subprocess.call(cmd, cwd=HERE)
+        if code in (0, 2):
+            return
+        now = time.time()
+        crashes = [t for t in crashes if now - t < 600] + [now]
+        log(f"supervisor: Voice Typer stopped unexpectedly (exit code {code}) - starting it again")
+        if len(crashes) >= 5:
+            log("supervisor: 5 crashes within 10 minutes - giving up")
+            return message("Voice Typer crashed 5 times within 10 minutes and was stopped.\n"
+                           "The reason is in voice-typer.log and voice-typer-crash.log.", error=True)
+        time.sleep(2 * len(crashes))
+
+
+def watch_parent(pid):
+    """Quit together with the supervisor, so no orphan copy keeps the hotkey."""
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        raise SystemExit(2)  # the supervisor is already gone
+    _HANDLES.append(handle)
+
+    def wait():
+        kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        log("supervisor is gone - quitting")
+        os._exit(0)
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def _thread_crashed(args):
+    log("a background thread crashed:\n" + "".join(
+        traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+    os._exit(1)  # the supervisor starts a fresh copy
+
+
+def run_app(args):
+    if already_running("Local\\VoiceTyperPersian.worker" if args.child else "Local\\VoiceTyperPersian"):
+        message(ALREADY_RUNNING)
+        raise SystemExit(2)
+    if args.child:
+        watch_parent(args.child)
+    # If Python itself ever crashes (not a normal error), the reason lands here.
+    import faulthandler
+    faulthandler.enable(open(os.path.join(HERE, "voice-typer-crash.log"), "a", encoding="utf-8"))
+    threading.excepthook = _thread_crashed
+    try:
+        app = App(load_config())
+        app.start()
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            fatal(e.code)
+        raise
+    if args.console:
+        return app.run_console()
+    try:
+        import pystray  # noqa: F401
+        import PIL  # noqa: F401
+    except ImportError:
+        log("pystray / Pillow not installed - running without a tray icon")
+        return app.run_console()
+    app.run_tray()
 
 
 def main():
@@ -1196,6 +1564,7 @@ def main():
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--shortcuts", nargs="?", const="Desktop,Programs", metavar="PLACES",
                     help="create 'Voice Typer' shortcuts (default: Desktop,Programs = Start menu)")
+    ap.add_argument("--child", type=int, metavar="PID", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.selftest:
@@ -1205,32 +1574,16 @@ def main():
     if args.list_devices:
         import sounddevice as sd
         return print(sd.query_devices())
-    cfg = load_config()
-    if args.test_mic:
-        return test_mic(cfg)
-    if args.test_api:
-        return test_api(cfg, args.test_api)
-    if args.test_ai:
+    if args.test_mic or args.test_api or args.test_ai:
+        cfg = load_config()
+        if args.test_mic:
+            return test_mic(cfg)
+        if args.test_api:
+            return test_api(cfg, args.test_api)
         return test_ai(cfg, args.test_ai)
-
-    mutex, running = already_running()  # noqa: F841  (kept alive until exit)
-    if running:
-        text = "Voice Typer is already running - look for the microphone icon next to the clock."
-        if sys.stdout is None:
-            user32.MessageBoxW(None, text, "Voice Typer", 0x40)
-        raise SystemExit(text)
-
-    app = App(cfg)
-    app.start()
-    if args.console:
-        return app.run_console()
-    try:
-        import pystray  # noqa: F401
-        import PIL  # noqa: F401
-    except ImportError:
-        log("pystray / Pillow not installed - running without a tray icon")
-        return app.run_console()
-    app.run_tray()
+    if args.child or args.console:
+        return run_app(args)
+    return supervise()
 
 
 if __name__ == "__main__":
