@@ -890,7 +890,7 @@ class HotkeyHook(threading.Thread):
         self.ready.set()
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            if msg.message == WM_APP_REHOOK and not msg.hwnd:
+            if msg.message == WM_APP_REHOOK and not msg.hWnd:
                 new = self._install()  # the new hook first, so no key press slips through
                 if new:
                     user32.UnhookWindowsHookEx(hook)
@@ -1257,7 +1257,7 @@ class App:
         except ApiError as e:
             beep("error")
             self.last_failed = pcm
-            self.notify(f"{e}\nضبط نگه داشته شد؛ از منوی آیکون «ارسال دوباره‌ی آخرین ضبط» را بزنید.",
+            self.notify(f"{e}\nضبط نگه داشته شد؛ از منوی آیکون «ارسال دوباره‌ی آخرین ضبط ناموفق» را بزنید.",
                         force=True)
             return
         t1 = time.monotonic()
@@ -1390,8 +1390,13 @@ def selftest():
     if hook.error:
         raise SystemExit(f"hook failed: {hook.error}")
     time.sleep(0.3)
+    for _ in range(3):  # renewing the hook must keep the thread alive
+        hook.rehook()
+        time.sleep(0.2)
+    assert hook.is_alive(), "keyboard hook thread died while renewing the hook"
     hook.stop()
     hook.join(2)
+    assert not hook.is_alive()
     assert parse_duration("2h52m48s") == 10368 and parse_duration("14.5s") == 14.5
     secret = "test-" + uuid.uuid4().hex
     assert dpapi(dpapi(secret.encode(), protect=True), protect=False).decode() == secret
