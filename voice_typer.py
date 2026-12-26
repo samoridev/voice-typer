@@ -164,6 +164,14 @@ def load_words():
     return _words_cache["vocab"], _words_cache["repl"]
 
 
+def apply_replacements(text, replacements):
+    """words.txt 'wrong => right' lines, whole words only (so a rule for
+    'لاین' does not touch 'آنلاین')."""
+    for wrong, right in replacements:
+        text = re.sub(r"(?<!\w)" + re.escape(wrong) + r"(?!\w)", lambda _m: right, text)
+    return text
+
+
 def whisper_prompt(cfg, vocab):
     """Short glossary for Whisper (its prompt is limited to ~224 tokens)."""
     parts = [cfg["prompt"]] if cfg["prompt"] else []
@@ -448,13 +456,16 @@ Rules:
 
 ENGLISH_RULES = {
     "persian": "3. English words spoken inside Persian: keep them in Persian letters, spelled the way Persians normally write them (e.g. «ساند دفکت» -> «ساند افکت»، «رفرنس»، «ترنزیشن»، «کالر گریدینگ»).",
-    "english": "3. English words spoken inside Persian: write them in English letters (e.g. «ساند افکت» -> sound effect, «رفرنس» -> reference, «ترنزیشن» -> transition). Everyday loanwords that Persians normally write in Persian letters stay in Persian (فیلم، ویدیو، اینترنت، موبایل، المان، ادیت، پیج).",
+    "english": "3. IMPORTANT - English words: go through the text word by word. Every word that is really an English word (the recognizer wrote it by sound in Persian letters, often misspelled) must be written in correct English letters - even common ones like reference, edit, caption, background, line, bold, element, and brand or app names. Examples: «رفرنس» -> reference, «ساند دفکت الامان» -> sound effect element, «ادیت کنم» -> edit کنم, «ترنزیشن های» -> transitionهای, «بک گراند» -> background, «کالر گریدینگ» -> color grading, «اینستاگرام» -> Instagram. Use lowercase except for names. Keep the Persian grammar around them (کنم، ها، رو). Only these old, fully Persian loanwords stay in Persian letters: فیلم، اینترنت، موبایل، کامپیوتر، ویدیو، فایل، عکس، تلفن، سرور.",
 }
 
 
 def ai_system_prompt(cfg, vocab):
-    rules = AI_RULES.format(english_rule=ENGLISH_RULES.get(cfg["english_words"], ENGLISH_RULES["persian"]))
-    if vocab:
+    mode = cfg["english_words"] if cfg["english_words"] in ENGLISH_RULES else "persian"
+    rules = AI_RULES.format(english_rule=ENGLISH_RULES[mode])
+    # In english mode the Persian-spelled word list would pull the model back to
+    # Persian letters, so it is only given to Whisper (which needs it to hear right).
+    if vocab and mode == "persian":
         rules += "\nWords this speaker often uses (prefer these spellings): " + "، ".join(vocab)
     return rules
 
@@ -999,8 +1010,7 @@ class App:
             log(f"   (no text) {t1 - t0:.1f}s")
             return
         text, ai_model = ai_correct(raw, cfg, self.opener, self.ai_pool, vocab)
-        for wrong, right in replacements:
-            text = text.replace(wrong, right)
+        text = apply_replacements(text, replacements)
         t2 = time.monotonic()
         log(f"   {seconds:.1f}s audio | speech {t1 - t0:.1f}s ({model}) | "
             f"fix {t2 - t1:.1f}s ({ai_model or '-'}) | left today: {self.stt_pool.summary()}")
@@ -1089,8 +1099,7 @@ def test_api(cfg, path):
     raw, model = transcribe(to_wav(audio), cfg, opener, pool, whisper_prompt(cfg, vocab))
     t1 = time.monotonic()
     text, ai_model = ai_correct(raw, cfg, opener, ModelPool(cfg["ai_models"]), vocab)
-    for wrong, right in replacements:
-        text = text.replace(wrong, right)
+    text = apply_replacements(text, replacements)
     print(f"speech {t1 - t0:.1f}s ({model}): {raw}")
     print(f"fixed  {time.monotonic() - t1:.1f}s ({ai_model or '-'}): {text}")
     print(f"left today on speech models: {pool.summary()}")
@@ -1100,8 +1109,7 @@ def test_ai(cfg, text):
     vocab, replacements = load_words()
     t0 = time.monotonic()
     out, model = ai_correct(text, cfg, make_opener(cfg), ModelPool(cfg["ai_models"]), vocab)
-    for wrong, right in replacements:
-        out = out.replace(wrong, right)
+    out = apply_replacements(out, replacements)
     print(f"{time.monotonic() - t0:.1f}s ({model or '-'}): {out}")
 
 
