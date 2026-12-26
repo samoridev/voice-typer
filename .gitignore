@@ -1,0 +1,11 @@
+# personal settings (contains the API key) - share config.example.ini instead
+config.ini
+# local Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+# personal data: dictation history, log, voice recordings
+history.txt
+voice-typer.log
+voice-typer.log.old
+*.wav
