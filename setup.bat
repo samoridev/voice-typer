@@ -17,9 +17,11 @@ echo Installing libraries...
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt || goto :failed
 if not exist config.ini copy config.example.ini config.ini >nul
 ".venv\Scripts\python.exe" voice_typer.py --selftest
+echo Creating "Voice Typer" shortcuts on the desktop and in the Start menu...
+".venv\Scripts\python.exe" voice_typer.py --shortcuts
 
 echo.
-echo Done. Put your Groq API key after "api_key =" in config.ini, save it, then run start.bat
+echo Done. Put your Groq API key after "api_key =" in config.ini, save it, then open "Voice Typer" from the desktop or the Start menu
 notepad config.ini
 goto :eof
 

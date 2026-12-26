@@ -1145,6 +1145,35 @@ async def _request(manager_class):
     return await manager_class.request_async()
 
 
+SHORTCUT_PS = r"""
+$shell = New-Object -ComObject WScript.Shell
+foreach ($name in $env:VT_PLACES.Split(',')) {
+    $dir = [Environment]::GetFolderPath($name)
+    if (-not $dir) { continue }
+    $link = $shell.CreateShortcut((Join-Path $dir 'Voice Typer.lnk'))
+    $link.TargetPath = $env:VT_TARGET
+    $link.Arguments = '"' + $env:VT_SCRIPT + '"'
+    $link.WorkingDirectory = $env:VT_DIR
+    $link.IconLocation = $env:VT_ICON
+    $link.Description = 'Persian voice typing - hold Caps Lock and speak'
+    $link.Save()
+    Write-Output ('created: ' + (Join-Path $dir 'Voice Typer.lnk'))
+}
+"""
+
+
+def make_shortcuts(places="Desktop,Programs"):
+    """Desktop / Start menu shortcuts that start Voice Typer without a window."""
+    import subprocess
+    icon = os.path.join(HERE, "voice-typer.ico")
+    make_icons()["ready"].save(icon, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64)])
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    env = dict(os.environ, VT_PLACES=places, VT_TARGET=pythonw, VT_DIR=HERE, VT_ICON=icon,
+               VT_SCRIPT=os.path.join(HERE, "voice_typer.py"))
+    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", SHORTCUT_PS],
+                   env=env, check=True)
+
+
 def already_running():
     kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
     kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -1165,10 +1194,14 @@ def main():
     ap.add_argument("--test-ai", metavar="TEXT")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--list-devices", action="store_true")
+    ap.add_argument("--shortcuts", nargs="?", const="Desktop,Programs", metavar="PLACES",
+                    help="create 'Voice Typer' shortcuts (default: Desktop,Programs = Start menu)")
     args = ap.parse_args()
 
     if args.selftest:
         return selftest()
+    if args.shortcuts:
+        return make_shortcuts(args.shortcuts)
     if args.list_devices:
         import sounddevice as sd
         return print(sd.query_devices())
