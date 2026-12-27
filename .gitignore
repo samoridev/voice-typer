@@ -16,3 +16,5 @@ voice-typer.ico
 api-key.dat
 # half-written files from safe saving
 *.tmp
+# last known address of the API server (used when DNS fails)
+dns-cache.json

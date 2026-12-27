@@ -9,27 +9,34 @@ Music that is playing is paused while the key is held and resumed on release.
 
 A microphone icon next to the clock shows the state:
     green = ready   red = recording   yellow = working   grey = paused
-Left-click it to pause / resume. Right-click for history, words, settings, quit.
+    orange = no connection: recordings wait and are sent by themselves later
+Left-click it to pause / resume. Right-click for the waiting queue, a
+connection check (with the fix for what is wrong), history, settings, quit.
 
 Run:    start.bat   (no window)        debug.bat   (with a log window)
-Tests:  voice_typer.py --test-mic | --test-api FILE.wav | --test-ai "text" | --selftest
+Tests:  voice_typer.py --test-mic | --test-api FILE.wav | --test-ai "text" | --selftest | --doctor
 """
 import argparse
 import array
+import collections
 import configparser
 import ctypes
+import http.client
 import io
 import json
 import math
 import os
 import queue
 import re
+import socket
+import ssl
 import sys
 import threading
 import time
 import traceback
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -41,6 +48,7 @@ WORDS_PATH = os.path.join(HERE, "words.txt")
 HISTORY_PATH = os.path.join(HERE, "history.txt")
 LOG_PATH = os.path.join(HERE, "voice-typer.log")
 KEY_PATH = os.path.join(HERE, "api-key.dat")
+DNS_CACHE_PATH = os.path.join(HERE, "dns-cache.json")
 RATE = 16000  # Whisper works at 16 kHz mono
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -447,15 +455,284 @@ class Recorder:
 
 
 # --------------------------------------------------------------------------
-# API (OpenAI-compatible), rate limits and model fallback
+# network: every way out (VPN proxy / direct), remembered DNS, clear errors
 # --------------------------------------------------------------------------
+# Local ports of common VPN apps, tried only when the usual ways fail:
+# v2rayN (10808 / 10809), Clash / mihomo (7890), sing-box / Hiddify (2080, 12334).
+LOCAL_PROXY_PORTS = (10808, 10809, 7890, 2080, 12334)
+VPN_APPS = ("v2rayn", "xray", "sing-box", "hiddify", "nekoray", "nekobox", "clash", "mihomo",
+            "v2ray", "openvpn", "wireguard", "psiphon", "outline", "windscribe", "proton")
+
+_dns_hosts = set()  # only the API server's addresses are remembered
+_dns_known = {}     # host -> addresses that answered last time
+_dns_lock = threading.Lock()
+_real_getaddrinfo = socket.getaddrinfo
+
+
+def _load_dns_cache():
+    try:
+        with open(DNS_CACHE_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        for host, ips in data.items():
+            if isinstance(host, str) and isinstance(ips, list):
+                _dns_known[host] = [ip for ip in ips if isinstance(ip, str)][:8]
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _getaddrinfo(host, port, *args, **kwargs):
+    """socket.getaddrinfo that remembers the API server's addresses. When DNS
+    stops answering for a while (VPN reconnecting, a TUN hiccup...) the address
+    that worked last time is used. Still safe: https checks the server's
+    certificate against its real name, so a wrong address can never be trusted."""
+    try:
+        result = _real_getaddrinfo(host, port, *args, **kwargs)
+    except socket.gaierror:
+        ips = _dns_known.get(host) if host in _dns_hosts else None
+        if not ips:
+            raise
+        result = []
+        for ip in ips:
+            try:
+                result += _real_getaddrinfo(ip, port, *args, **kwargs)
+            except socket.gaierror:
+                pass
+        if not result:
+            raise
+        log(f"   DNS did not answer for {host} - using its last known address")
+        return result
+    if host in _dns_hosts:
+        ips = list(dict.fromkeys(r[4][0] for r in result))[:8]
+        with _dns_lock:
+            if ips and set(ips) != set(_dns_known.get(host, ())):
+                _dns_known[host] = ips
+                try:
+                    write_atomic(DNS_CACHE_PATH, json.dumps(_dns_known).encode("utf-8"))
+                except OSError:
+                    pass
+    return result
+
+
+socket.getaddrinfo = _getaddrinfo
+_load_dns_cache()
+
+
+def system_proxy():
+    """The Windows proxy right now (v2rayN 'system proxy'); read fresh every
+    time, because the VPN app turns it on and off while we are running."""
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return ""
+    return proxies.get("https") or proxies.get("http") or ""
+
+
+def _host_port(url):
+    parts = urllib.parse.urlsplit(url if "//" in url else "http://" + url)
+    return parts.hostname or "", parts.port or 80
+
+
+def listening(url, timeout=0.4):
+    """True if something answers on this proxy's port."""
+    host, port = _host_port(url)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def route_label(route):
+    return f"proxy {route.split('//')[-1]}" if route else "direct"
+
+
+def vpn_apps():
+    """Names of running VPN apps (None if the process list cannot be read)."""
+    import subprocess
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                             errors="replace", timeout=8, creationflags=0x08000000).stdout
+    except Exception:
+        return None
+    found = []
+    for line in out.splitlines():
+        name = line.split('","')[0].strip('"')
+        base = name.rsplit(".", 1)[0]
+        if base.lower().startswith(VPN_APPS) and base not in found:
+            found.append(base)
+    return found
+
+
+NETWORK_KINDS = {"dns", "proxy_down", "vpn_server", "timeout", "ssl", "offline", "network"}
+
+
 class ApiError(Exception):
-    def __init__(self, message, status=None, retry_after=None):
+    """kind says what went wrong, so the user gets the matching fix:
+    dns, proxy_down, vpn_server, timeout, ssl, offline, network  (no real answer)
+    server (5xx), auth (401), no_key, forbidden (403), quota (429), too_long (413), http (other)."""
+
+    def __init__(self, message, status=None, retry_after=None, kind="http", route=None):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.kind = kind
+        self.route = route
+
+    @property
+    def network(self):
+        """No usable answer: another way out, or a later try, may work."""
+        return self.kind in NETWORK_KINDS or self.kind == "server"
 
 
+def network_kind(reason, route):
+    text = str(reason)
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    if isinstance(reason, TimeoutError) or "timed out" in text:
+        return "timeout"
+    if isinstance(reason, ssl.SSLError):
+        return "ssl"
+    if "Tunnel connection failed" in text:
+        return "vpn_server"  # the proxy is there but could not reach its VPN server
+    if isinstance(reason, ConnectionRefusedError):
+        return "proxy_down" if route else "offline"
+    if getattr(reason, "winerror", None) in (10050, 10051, 10065):  # network down / unreachable
+        return "offline"
+    return "network"
+
+
+# What happened and what to do, in Persian (short: a Windows notification holds ~250 letters).
+PROBLEMS = {
+    "dns": ("اینترنت یا VPN قطع است (DNS جواب نداد).",
+            "صبر کنید تا VPN وصل شود؛ اگر طول کشید در v2rayN سرور را عوض کنید."),
+    "proxy_down": ("پروکسی v2rayN جواب نمی‌دهد.",
+                   "v2rayN را باز کنید، یا یک بار ببندید و دوباره باز کنید."),
+    "vpn_server": ("v2rayN باز است ولی سرور VPN وصل نمی‌شود.",
+                   "در v2rayN سرور دیگری انتخاب کنید."),
+    "timeout": ("سرور جواب نداد (اینترنت کند یا VPN ضعیف).",
+                "در v2rayN سرور دیگری انتخاب کنید."),
+    "ssl": ("اتصال امن برقرار نشد.",
+            "ساعت و تاریخ ویندوز را چک کنید یا سرور VPN را عوض کنید."),
+    "offline": ("اینترنت قطع است.", "کابل یا وای‌فای و VPN را چک کنید."),
+    "network": ("اتصال اینترنت قطع شد.", "اینترنت و VPN را چک کنید."),
+    "server": ("سرور Groq موقتاً مشکل دارد.", "لازم نیست کاری کنید."),
+    "forbidden": ("Groq دسترسی را رد کرد (احتمالاً محدودیت کشور یا آی‌پی).",
+                  "VPN را روشن کنید یا سرور کشور دیگری انتخاب کنید."),
+    "auth": ("کلید API رد شد.",
+             "کلید تازه از console.groq.com/keys بگیرید، در config.ini جلوی api_key بگذارید "
+             "و از منو «خواندن دوباره‌ی تنظیمات» را بزنید."),
+    "no_key": ("کلید API گذاشته نشده.",
+               "کلید را از console.groq.com/keys بگیرید، در config.ini جلوی api_key بگذارید "
+               "و از منو «خواندن دوباره‌ی تنظیمات» را بزنید."),
+    "quota": ("سهمیه‌ی رایگان امروز تمام شد.", "خودش وقتی سهمیه آزاد شد می‌فرستد."),
+    "too_long": ("ضبط برای Groq خیلی بزرگ بود.", "کوتاه‌تر حرف بزنید (چند دقیقه در هر بار)."),
+    "http": ("Groq درخواست را نپذیرفت.", "از منوی آیکون «بررسی اتصال و رفع مشکل» را بزنید."),
+}
+KEEP_KINDS = NETWORK_KINDS | {"server", "forbidden", "auth", "no_key", "quota"}
+
+
+def fa_num(n):
+    """12 -> ۱۲ (numbers inside Persian messages)."""
+    return str(n).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def explain(e):
+    """(problem, fix) in Persian for an ApiError."""
+    problem, fix = PROBLEMS.get(e.kind, PROBLEMS["http"])
+    if e.kind == "quota" and e.retry_after:
+        fix = f"حدود {fa_num(int(e.retry_after // 60) + 1)} دقیقه‌ی دیگر خودش می‌فرستد."
+    elif e.kind in NETWORK_KINDS and not system_proxy():
+        apps = vpn_apps()
+        if apps == []:  # nothing running (None = could not check)
+            fix = "اینترنت را چک کنید؛ v2rayN هم باز نیست، اگر لازمش دارید بازش کنید."
+    return problem, fix
+
+
+class Net:
+    """Sends API requests over whichever way out works right now: the proxy
+    in config.ini, the Windows proxy (v2rayN system proxy), a direct connection
+    (v2rayN TUN mode, or no VPN), and as a last resort a local VPN port it
+    finds. The way that worked last is tried first. Everything is checked
+    fresh for each request, so turning the VPN or its proxy on or off later
+    never needs a restart."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.good = None
+        self._openers = {}
+        host = urllib.parse.urlsplit(cfg["base_url"]).hostname
+        if host:
+            _dns_hosts.add(host)
+        self.host = host
+
+    def opener(self, route):
+        if route not in self._openers:
+            proxies = {"http": route, "https": route} if route else {}
+            self._openers[route] = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+        return self._openers[route]
+
+    def routes(self):
+        out = []
+        for route in (self.cfg["proxy"], system_proxy()):
+            if route and route not in out:
+                out.append(route)
+        out.append("")  # direct: last, unless it is the one that worked last time
+        if self.good in out:
+            out.remove(self.good)
+            out.insert(0, self.good)
+        return out
+
+    def extra_routes(self, tried):
+        out = []
+        for port in LOCAL_PROXY_PORTS:
+            url = f"http://127.0.0.1:{port}"
+            if url not in tried and listening(url):
+                out.append(url)
+        return out
+
+    def _post_any(self, path, body, content_type):
+        tried, errors = [], []
+        for stage in (self.routes, lambda: self.extra_routes(tried)):
+            for route in stage():
+                tried.append(route)
+                try:
+                    result = api_request(self.cfg, self.opener(route), path, body, content_type, route)
+                except ApiError as e:
+                    errors.append(e)
+                    if not (e.network or e.kind == "forbidden"):
+                        raise  # a real answer from Groq (key, limit...): other ways give the same
+                    log(f"   {route_label(route)}: {e}")
+                    continue
+                if route != self.good:
+                    if self.good is not None or len(tried) > 1:
+                        log(f"   network: now going {route_label(route)}")
+                    self.good = route
+                return result
+        # Nothing worked. An answer that did reach Groq tells more than a dead route.
+        answered = [e for e in errors if e.status]
+        raise (answered or errors)[0]
+
+    def post(self, path, body, content_type, patience=0.0):
+        """Tries every way out; if none works, waits a little and tries again
+        until `patience` seconds have passed, then raises the error."""
+        start = time.monotonic()
+        waits = [2, 3, 5, 5, 10]
+        while True:
+            try:
+                return self._post_any(path, body, content_type)
+            except ApiError as e:
+                if not e.network:
+                    raise
+                wait = waits.pop(0) if waits else 10
+                if time.monotonic() - start + wait > patience:
+                    raise
+                log(f"   no way out works ({e.kind}) - trying again in {wait}s")
+                time.sleep(wait)
+
+
+# --------------------------------------------------------------------------
+# API (OpenAI-compatible), rate limits and model fallback
+# --------------------------------------------------------------------------
 def parse_duration(text):
     """'2h52m48s' / '14.3s' / '120' -> seconds (None if unknown)."""
     if not text:
@@ -488,10 +765,10 @@ class ModelPool:
         self.blocked[name] = time.time() + max(30.0, seconds or 600.0)
         self.remaining[name] = 0
 
-    def minutes_until_free(self):
+    def seconds_until_free(self):
         now = time.time()
         waits = [self.blocked.get(n, 0) - now for n in self.names]
-        return int(max(0.0, min(waits)) // 60) + 1 if waits else 1
+        return max(30.0, min(waits)) if waits else 60.0
 
     def note(self, name, headers):
         value = headers.get("x-ratelimit-remaining-requests")
@@ -507,51 +784,41 @@ class ModelPool:
         return f"{known}+" if unknown else str(known)
 
 
-def make_opener(cfg):
-    if cfg["proxy"]:
-        handler = urllib.request.ProxyHandler({"http": cfg["proxy"], "https": cfg["proxy"]})
-        return urllib.request.build_opener(handler)
-    return urllib.request.build_opener()  # uses Windows / environment proxy settings
-
-
-def api_post(cfg, opener, path, body, content_type):
+def api_request(cfg, opener, path, body=None, content_type=None, route=""):
+    """One request over one way out. body None = GET."""
     if not cfg["api_key"]:
-        raise ApiError("No API key: put your key after 'api_key =' in config.ini", status=401)
-    req = urllib.request.Request(
-        cfg["base_url"] + path, data=body, method="POST",
-        headers={"Authorization": "Bearer " + cfg["api_key"], "Content-Type": content_type,
-                 "User-Agent": "voice-typer/2.0"})
+        raise ApiError("No API key: put your key after 'api_key =' in config.ini",
+                       status=401, kind="no_key")
+    headers = {"Authorization": "Bearer " + cfg["api_key"], "User-Agent": "voice-typer/2.1"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(cfg["base_url"] + path, data=body, headers=headers,
+                                 method="GET" if body is None else "POST")
     try:
         with opener.open(req, timeout=cfg["timeout"]) as resp:
             return json.loads(resp.read().decode("utf-8")), resp.headers
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:300]
+        try:
+            detail = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            detail = ""
         try:
             detail = json.loads(detail)["error"]["message"]
         except Exception:
             pass
         wait = (parse_duration(e.headers.get("retry-after"))
                 or parse_duration(e.headers.get("x-ratelimit-reset-requests")))
+        kinds = {401: "auth", 403: "forbidden", 413: "too_long", 429: "quota"}
+        kind = kinds.get(e.code, "server" if e.code >= 500 else "http")
         names = {401: "API key rejected", 403: "Access denied (region blocked? turn the VPN on)",
                  413: "Recording too long", 429: "Rate limit reached"}
-        raise ApiError(f"{names.get(e.code, f'HTTP {e.code}')}: {detail}", status=e.code, retry_after=wait)
+        raise ApiError(f"{names.get(e.code, f'HTTP {e.code}')}: {detail}", status=e.code,
+                       retry_after=wait, kind=kind, route=route)
     except urllib.error.URLError as e:
-        raise ApiError(f"Network error (internet or VPN off?): {e.reason}")
-    except (TimeoutError, OSError) as e:
-        raise ApiError(f"No answer from the server: {e}")
-
-
-def api_post_retry(cfg, opener, path, body, content_type, attempts=2):
-    """One more try after a network hiccup (VPN reconnecting...) or a server error (5xx)."""
-    for attempt in range(attempts):
-        try:
-            return api_post(cfg, opener, path, body, content_type)
-        except ApiError as e:
-            if attempt + 1 < attempts and (e.status is None or e.status >= 500):
-                log(f"   {e} - trying once more")
-                time.sleep(1.5)
-                continue
-            raise
+        raise ApiError(f"Network error: {e.reason}", kind=network_kind(e.reason, route), route=route)
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        # connection dropped while sending/reading, or a broken answer (proxy page...)
+        raise ApiError(f"Connection broke: {e!r}", kind=network_kind(e, route), route=route)
 
 
 def multipart(fields, wav_bytes):
@@ -566,7 +833,7 @@ def multipart(fields, wav_bytes):
     return bytes(body), "multipart/form-data; boundary=" + boundary
 
 
-def transcribe(wav_bytes, cfg, opener, pool, prompt=""):
+def transcribe(wav_bytes, cfg, net, pool, prompt="", patience=0.0):
     """Returns (text, model). Falls back to the next model when one is over its limit."""
     for model in pool.available():
         fields = {"model": model, "response_format": "json", "temperature": "0"}
@@ -576,17 +843,77 @@ def transcribe(wav_bytes, cfg, opener, pool, prompt=""):
             fields["prompt"] = prompt
         body, ctype = multipart(fields, wav_bytes)
         try:
-            data, headers = api_post_retry(cfg, opener, "/audio/transcriptions", body, ctype)
+            data, headers = net.post("/audio/transcriptions", body, ctype, patience)
         except ApiError as e:
-            if e.status == 429:
+            if e.kind == "quota":
                 pool.block(model, e.retry_after)
                 log(f"   {model}: daily limit reached, trying the next model")
                 continue
             raise
         pool.note(model, headers)
         return " ".join((data.get("text") or "").split()), model
+    wait = pool.seconds_until_free()
     raise ApiError("Today's free limit is used up on all speech models; "
-                   f"it frees up again in about {pool.minutes_until_free()} min", status=429)
+                   f"it frees up again in about {int(wait // 60) + 1} min",
+                   status=429, retry_after=wait, kind="quota")
+
+
+def doctor(cfg, net=None):
+    """Checks every link of the chain (VPN app, Windows proxy, DNS, each way
+    to Groq, the key) and returns (works, report in Persian with the fixes)."""
+    net = net or Net(cfg)
+    lines, fixes, works = [], [], False
+    apps = vpn_apps()
+    if apps is not None:
+        lines.append("برنامه‌ی VPN: " + ("، ".join(apps) if apps else "هیچ‌کدام باز نیست"))
+    sp = system_proxy()
+    if sp:
+        alive = listening(sp)
+        lines.append(f"پروکسی ویندوز: روشن ({sp.split('//')[-1]}) - "
+                     + ("جواب می‌دهد" if alive else "جواب نمی‌دهد"))
+        if not alive:
+            fixes.append("پروکسی ویندوز روشن است ولی برنامه‌ی VPN پشتش نیست: v2rayN را باز کنید.")
+    else:
+        lines.append("پروکسی ویندوز: خاموش")
+    if net.host:
+        try:
+            ips = sorted({r[4][0] for r in _real_getaddrinfo(net.host, 443, proto=socket.IPPROTO_TCP)})
+            lines.append(f"DNS: درست ({net.host} = {ips[0]})")
+        except socket.gaierror:
+            saved = "، آدرس ذخیره‌شده استفاده می‌شود" if _dns_known.get(net.host) else ""
+            lines.append(f"DNS: جواب نداد{saved}")
+    if not cfg["api_key"]:
+        lines.append("کلید API: گذاشته نشده")
+        fixes.append(PROBLEMS["no_key"][1])
+        return False, "\n".join(lines + [""] + fixes)
+    seen, routes = [], net.routes()
+    routes += net.extra_routes(routes)
+    for route in routes:
+        if route in seen:
+            continue
+        seen.append(route)
+        name = "مستقیم (یا TUN)" if not route else f"پروکسی {route.split('//')[-1]}"
+        t0 = time.monotonic()
+        try:
+            api_request(cfg, net.opener(route), "/models", route=route)
+        except ApiError as e:
+            problem, fix = explain(e)
+            lines.append(f"✗ راه {name}: {problem}")
+            if e.kind in ("auth", "quota", "too_long", "http") and fix not in fixes:
+                fixes.append(fix)
+            continue
+        lines.append(f"✓ راه {name}: Groq وصل است ({time.monotonic() - t0:.1f} ثانیه)")
+        if not works:
+            net.good = route
+        works = True
+    if works:
+        lines.append("\nنتیجه: اتصال درست است و برنامه از راهی که کار می‌کند استفاده می‌کند.")
+    else:
+        if not fixes:
+            fixes.append("هیچ راهی به Groq باز نیست: اینترنت را چک کنید، v2rayN را باز کنید "
+                         "و در آن سرور دیگری انتخاب کنید؛ بعد دوباره «بررسی اتصال» را بزنید.")
+        lines.append("\nنتیجه: الان به Groq وصل نمی‌شود.")
+    return works, "\n".join(lines + ([""] + ["راه‌حل: " + f for f in fixes] if fixes else []))
 
 
 # --------------------------------------------------------------------------
@@ -616,7 +943,7 @@ def ai_system_prompt(cfg, vocab):
     return rules
 
 
-def ai_correct(text, cfg, opener, pool, vocab):
+def ai_correct(text, cfg, net, pool, vocab):
     """Returns (corrected text, model) or (original text, None)."""
     if not cfg["ai_enabled"] or len(text.split()) < cfg["ai_min_words"]:
         return text, None
@@ -631,10 +958,10 @@ def ai_correct(text, cfg, opener, pool, vocab):
         if "gpt-oss" in model:
             payload.update(reasoning_effort="low", include_reasoning=False)
         try:
-            data, headers = api_post(cfg, opener, "/chat/completions",
+            data, headers = net.post("/chat/completions",
                                      json.dumps(payload).encode("utf-8"), "application/json")
         except ApiError as e:
-            if e.status == 429:
+            if e.kind == "quota":
                 pool.block(model, e.retry_after)
                 continue
             log(f"   AI correction skipped: {e}")
@@ -991,9 +1318,18 @@ class MediaPauser(threading.Thread):
 # tray icon pictures
 # --------------------------------------------------------------------------
 STATE_COLORS = {"ready": "#2e7d32", "recording": "#d32f2f", "working": "#f9a825",
-                "paused": "#757575", "error": "#6a1b9a"}
+                "paused": "#757575", "error": "#6a1b9a", "waiting": "#ef6c00"}
 STATE_NAMES = {"ready": "آماده", "recording": "در حال ضبط", "working": "در حال تبدیل",
-               "paused": "غیرفعال", "error": "خطا"}
+               "paused": "غیرفعال", "error": "خطا", "waiting": "در انتظار اینترنت"}
+
+user32.GetForegroundWindow.restype = wintypes.HWND
+
+
+def foreground_window():
+    try:
+        return user32.GetForegroundWindow() or 0
+    except Exception:
+        return 0
 
 
 def make_icons():
@@ -1043,6 +1379,10 @@ def open_file(path):
         log(f"could not open {path}: {e}")
 
 
+MAX_PENDING = 30  # recordings kept while offline (memory only)
+PATIENCE = 20     # seconds a fresh recording keeps trying before it waits in the queue
+
+
 class App:
     def __init__(self, cfg):
         global _sounds_on
@@ -1051,7 +1391,7 @@ class App:
         self.vk = VK_CODES.get(cfg["hotkey"])
         if self.vk is None:
             raise SystemExit(f"Unknown hotkey '{cfg['hotkey']}'. Use one of: {', '.join(VK_CODES)}")
-        self.opener = make_opener(cfg)
+        self.net = Net(cfg)
         self.stt_pool = ModelPool(cfg["stt_models"])
         self.ai_pool = ModelPool(cfg["ai_models"])
         self.recorder = Recorder(cfg["device"])
@@ -1064,8 +1404,17 @@ class App:
         self.state = "ready"
         self.icon = None
         self.icons = None
+        self.menu_sig = None
         self.last_notice = 0.0
-        self.last_failed = None  # last recording that could not be sent (memory only, never on disk)
+        # Recordings that could not be turned into text yet (no internet, VPN
+        # down, limit reached...). Kept in memory only, never on disk, and sent
+        # again automatically as soon as a way to Groq works.
+        self.pending = collections.deque()
+        self.pending_lock = threading.Lock()
+        self.next_try = 0.0
+        self.backoff = 0.0
+        self.recovered = []
+        self.wake = threading.Event()
         self.last_prune = 0.0
         self.stopping = False
 
@@ -1076,13 +1425,25 @@ class App:
         if self.hook.error:
             raise SystemExit(f"Could not install the keyboard hook: {self.hook.error}")
         threading.Thread(target=self.worker_loop, daemon=True).start()
+        threading.Thread(target=self.pending_loop, daemon=True).start()
+        threading.Thread(target=self.warm_dns, daemon=True).start()
         self.media.start()
         self.prune()
         log(f"Voice Typer ready. Hold [{self.cfg['hotkey'].upper()}], speak, release. "
             f"speech: {', '.join(self.cfg['stt_models'])} | AI fix: "
-            f"{', '.join(self.cfg['ai_models']) if self.cfg['ai_enabled'] else 'off'}")
+            f"{', '.join(self.cfg['ai_models']) if self.cfg['ai_enabled'] else 'off'} | "
+            f"network: {', '.join(route_label(r) for r in self.net.routes())}")
         if not self.cfg["api_key"]:
             log("WARNING: no API key yet - put it in config.ini")
+
+    def warm_dns(self):
+        """Look the server up once at start, so its address is known (and saved)
+        before the first time DNS might fail."""
+        if self.net.host:
+            try:
+                socket.getaddrinfo(self.net.host, 443, proto=socket.IPPROTO_TCP)
+            except OSError:
+                pass
 
     def prune(self):
         """History cleanup at start and then at most once a day."""
@@ -1099,9 +1460,17 @@ class App:
         self.state = state
         self.refresh_icon()
 
+    def icon_key(self):
+        if not self.enabled:
+            return "paused"
+        if self.state == "ready" and self.pending:
+            return "waiting"
+        return self.state
+
     def tooltip(self):
-        state = STATE_NAMES["paused"] if not self.enabled else STATE_NAMES.get(self.state, self.state)
-        text = f"Voice Typer - {state} - {self.cfg['hotkey']}"
+        text = f"Voice Typer - {STATE_NAMES.get(self.icon_key(), self.state)} - {self.cfg['hotkey']}"
+        if self.pending:
+            text += f" - {fa_num(len(self.pending))} ضبط در صف"
         left = self.stt_pool.summary()
         if left is not None:
             text += f" - باقی‌مانده امروز: {left}"
@@ -1110,10 +1479,13 @@ class App:
     def refresh_icon(self):
         if self.icon is None or self.icons is None:
             return
-        key = "paused" if not self.enabled else self.state
         try:
-            self.icon.icon = self.icons.get(key, self.icons["ready"])
+            self.icon.icon = self.icons.get(self.icon_key(), self.icons["ready"])
             self.icon.title = self.tooltip()
+            sig = (len(self.pending), self.enabled)
+            if sig != self.menu_sig:  # pystray builds the menu once: rebuild it when it changes
+                self.menu_sig = sig
+                self.icon.update_menu()
         except Exception:
             pass
 
@@ -1122,7 +1494,7 @@ class App:
         if self.icon is not None and (force or time.time() - self.last_notice > 20):
             self.last_notice = time.time()
             try:
-                self.icon.notify(message, "Voice Typer")
+                self.icon.notify(message[:250], "Voice Typer")
             except Exception:
                 pass
 
@@ -1172,10 +1544,7 @@ class App:
         elif kind == "reload":
             self.reload()
         elif kind == "retry":
-            pcm, self.last_failed = self.last_failed, None
-            if pcm is not None:
-                self.set_state("working")
-                self.jobs.put(("clipboard", pcm))
+            self.send_waiting_now()
         elif kind == "down" and self.enabled and not self.recording:
             self.pressed_at = when
             try:
@@ -1183,7 +1552,9 @@ class App:
             except Exception as e:
                 beep("error")
                 self.set_state("error")
-                self.notify(f"Cannot open the microphone: {e}")
+                self.notify(f"میکروفون باز نشد ({str(e)[:60]}).\nراه‌حل: وصل بودن میکروفون را چک کنید؛ "
+                            "در تنظیمات ویندوز ← Privacy ← Microphone دسترسی برنامه‌ها روشن باشد؛ "
+                            "بعد دوباره امتحان کنید.", force=True)
                 return
             self.recording = True
             if self.cfg["pause_music"]:
@@ -1200,7 +1571,14 @@ class App:
                 return
             beep("stop")
             self.set_state("working")
-            self.jobs.put(("type", pcm))
+            self.jobs.put({"mode": "type", "pcm": pcm, "hwnd": foreground_window()})
+
+    def send_waiting_now(self):
+        """Menu: try the waiting recordings right away (also the ones that
+        were waiting for a new API key)."""
+        self.backoff = 0.0
+        self.next_try = 0.0
+        self.wake.set()
 
     def reload(self):
         global _sounds_on
@@ -1215,7 +1593,7 @@ class App:
             return
         self.cfg = cfg
         _sounds_on = cfg["sounds"]
-        self.opener = make_opener(cfg)
+        self.net = Net(cfg)
         self.stt_pool = ModelPool(cfg["stt_models"])
         self.ai_pool = ModelPool(cfg["ai_models"])
         self.vk = self.hook.vk = vk
@@ -1224,54 +1602,76 @@ class App:
         log("settings reloaded")
         self.notify("تنظیمات دوباره خوانده شد", force=True)
         self.refresh_icon()
+        if self.pending:
+            self.send_waiting_now()  # e.g. a new API key: send what was waiting
 
     # ---------- speech -> text (another thread) ----------
     def worker_loop(self):
         while True:
-            mode, pcm = self.jobs.get()
+            job = self.jobs.get()
             try:
-                self.process(pcm, mode)
+                if job["mode"] == "pending":
+                    self.send_pending()
+                else:
+                    self.process(job)
             except Exception as e:
                 log(traceback.format_exc())
                 beep("error")
-                self.notify(f"Error: {e}")
+                if job["mode"] == "pending":
+                    self.next_try = float("inf")  # do not loop on a bug: only the menu retries
+                    self.notify(f"خطای غیرمنتظره ({str(e)[:80]}). ضبط‌ها در صف مانده‌اند؛ "
+                                "از منو «ارسال ضبط‌های در صف» را بزنید. جزئیات در گزارش کار.", force=True)
+                elif "pcm" in job or "audio" in job:
+                    self.keep(job, None)  # an unexpected error must not lose what was said
+                else:
+                    self.notify(f"خطای غیرمنتظره: {str(e)[:120]} (جزئیات در گزارش کار)")
             finally:
                 self.jobs.task_done()
                 if self.state == "working" and not self.jobs.unfinished_tasks:
                     self.set_state("ready")
 
-    def process(self, pcm, mode="type"):
+    def process(self, job):
+        """Turns one recording into text and delivers it. For a recording from the
+        waiting queue (mode 'pending') an ApiError is passed on to send_pending."""
         cfg = self.cfg
-        seconds = len(pcm) / RATE
-        speech, loudest, floor, audio = prepare_audio(pcm, cfg)
-        if seconds < 0.3 or not speech:
-            log(f"   skipped: {seconds:.1f}s, loudest {loudest:.4f} vs background {floor:.4f} "
-                "(too short or no speech heard)")
-            beep("skip")
-            return
+        waiting = job["mode"] == "pending"
+        if "audio" not in job:
+            pcm = job.pop("pcm")
+            seconds = len(pcm) / RATE
+            speech, loudest, floor, audio = prepare_audio(pcm, cfg)
+            if seconds < 0.3 or not speech:
+                log(f"   skipped: {seconds:.1f}s, loudest {loudest:.4f} vs background {floor:.4f} "
+                    "(too short or no speech heard)")
+                beep("skip")
+                return
+            job.update(audio=audio, seconds=seconds)
+        seconds = job["seconds"]
         vocab, replacements = load_words()
+        # Already offline (others are waiting)? One quick try, then into the queue.
+        patience = 0 if waiting or self.pending else PATIENCE
         t0 = time.monotonic()
         try:
-            raw, model = transcribe(to_wav(audio), cfg, self.opener, self.stt_pool,
-                                    whisper_prompt(cfg, vocab))
+            raw, model = transcribe(to_wav(job["audio"]), cfg, self.net, self.stt_pool,
+                                    whisper_prompt(cfg, vocab), patience=patience)
         except ApiError as e:
-            beep("error")
-            self.last_failed = pcm
-            self.notify(f"{e}\nضبط نگه داشته شد؛ از منوی آیکون «ارسال دوباره‌ی آخرین ضبط ناموفق» را بزنید.",
-                        force=True)
+            if waiting:
+                raise
+            self.keep(job, e)
             return
         t1 = time.monotonic()
+        if self.pending and not waiting:
+            self.send_waiting_now()  # the connection works again: send the waiting ones too
         if not raw:
             log(f"   (no text) {t1 - t0:.1f}s")
             return
-        text, ai_model = ai_correct(raw, cfg, self.opener, self.ai_pool, vocab)
+        text, ai_model = ai_correct(raw, cfg, self.net, self.ai_pool, vocab)
         text = sanitize_text(apply_replacements(text, replacements))
         if not text:
             return
         t2 = time.monotonic()
         log(f"   {seconds:.1f}s audio | speech {t1 - t0:.1f}s ({model}) | "
             f"fix {t2 - t1:.1f}s ({ai_model or '-'}) | {len(text.split())} words | "
-            f"left today: {self.stt_pool.summary()}")
+            f"left today: {self.stt_pool.summary()}" + (" | from the waiting queue" if waiting else ""))
         if cfg["log_text"]:  # off by default: the log should not hold what you said
             if text != raw:
                 log(f"   raw : {raw}")
@@ -1282,16 +1682,149 @@ class App:
             except OSError as e:
                 log(f"   could not write history.txt: {e}")
             self.prune()
-        try:
-            if mode == "clipboard":
+        self.deliver(text, job, delayed=t1 - t0 > 6)
+
+    def deliver(self, text, job, delayed):
+        if job["mode"] == "pending":
+            self.recovered.append(text)
+            try:
+                set_clipboard_text("\n".join(self.recovered), private=True)
+            except Exception as e:
+                log(f"   clipboard failed: {e}")
+            return
+        if delayed and foreground_window() != job.get("hwnd"):
+            # The answer came late and you are in another window now: do not type into it.
+            try:
                 set_clipboard_text(text, private=True)
-                self.notify("متن آماده است: جایی که می‌خواهید کلیک کنید و Ctrl+V بزنید.", force=True)
-            else:
-                out = text + (" " if cfg["trailing_space"] else "")
-                (paste_text if cfg["method"] == "paste" else type_text)(out)
+                self.notify("متن با تأخیر رسید و پنجره عوض شده بود، پس تایپ نشد. متن در کلیپ‌بورد است: "
+                            "جایی که می‌خواهید کلیک کنید و Ctrl+V بزنید.", force=True)
+                return
+            except Exception:
+                pass  # clipboard busy: type it after all
+        try:
+            out = text + (" " if self.cfg["trailing_space"] else "")
+            (paste_text if self.cfg["method"] == "paste" else type_text)(out)
         except Exception as e:
             beep("error")
-            self.notify(f"Could not type the text (it is in history.txt): {e}", force=True)
+            log(f"   typing failed: {e}")
+            try:
+                set_clipboard_text(text, private=True)
+                where = "متن در کلیپ‌بورد است: جایی که می‌خواهید کلیک کنید و Ctrl+V بزنید."
+            except Exception:
+                where = "متن در «تاریخچه‌ی متن‌ها» (منوی آیکون) هست."
+            self.notify(f"تایپ نشد ({str(e)[:60]}). {where}\nاگر در این برنامه تکرار شد، در config.ini "
+                        "مقدار method را paste بگذارید.", force=True)
+
+    # ---------- the waiting queue ----------
+    def keep(self, job, e):
+        """A recording that could not be turned into text waits in memory and is
+        sent again automatically - nothing you said is lost."""
+        if e is not None and e.kind not in KEEP_KINDS:
+            beep("error")
+            problem, fix = explain(e)
+            log(f"   not kept ({e.kind}): {e}")
+            self.notify(f"{problem}\nراه‌حل: {fix}", force=True)
+            return
+        with self.pending_lock:
+            if not self.pending:
+                self.recovered = []
+            job["mode"] = "pending"
+            job.pop("hwnd", None)
+            self.pending.append(job)
+            while len(self.pending) > MAX_PENDING:
+                self.pending.popleft()
+                log("   waiting queue full - the oldest recording was dropped")
+            count = len(self.pending)
+        beep("error")
+        if e is None:
+            self.next_try = float("inf")
+            self.notify("خطای غیرمنتظره؛ ضبط نگه داشته شد. از منوی آیکون «ارسال ضبط‌های در صف» را "
+                        "بزنید. جزئیات در گزارش کار.", force=True)
+        else:
+            log(f"   {e}")
+            self.schedule(e)
+            problem, fix = explain(e)
+            what = "ضبط نگه داشته شد" if count == 1 else f"{fa_num(count)} ضبط در صف است"
+            self.notify(f"{problem} {what}؛ وقتی درست شد خودکار می‌فرستم (متن در کلیپ‌بورد).\n"
+                        f"راه‌حل: {fix}", force=count == 1)
+        self.refresh_icon()
+
+    def schedule(self, e):
+        if e.kind == "quota":
+            wait = max(30.0, e.retry_after or self.stt_pool.seconds_until_free())
+        elif e.kind in ("auth", "no_key"):
+            wait = float("inf")  # until a new key is loaded (reload) or the menu is used
+        else:
+            self.backoff = min(30.0, max(5.0, self.backoff * 2))
+            wait = self.backoff
+        self.next_try = time.time() + wait
+        if wait != float("inf"):
+            log(f"   {len(self.pending)} recording(s) waiting - next try in {wait:.0f}s")
+
+    def pending_loop(self):
+        """Hands the oldest waiting recording to the worker when it is time."""
+        while not self.stopping:
+            self.wake.wait(5)
+            self.wake.clear()
+            if (self.pending and not self.recording and not self.jobs.unfinished_tasks
+                    and time.time() >= self.next_try):
+                self.jobs.put({"mode": "pending"})
+
+    def send_pending(self):
+        with self.pending_lock:
+            if not self.pending:
+                return
+            item = self.pending[0]
+        try:
+            self.process(item)
+        except ApiError as e:
+            if e.kind not in KEEP_KINDS:  # would fail forever: drop it and say why
+                with self.pending_lock:
+                    if self.pending and self.pending[0] is item:
+                        self.pending.popleft()
+                problem, fix = explain(e)
+                self.notify(f"یک ضبط در صف فرستاده نشد: {problem}\nراه‌حل: {fix}", force=True)
+            else:
+                self.schedule(e)
+            self.refresh_icon()
+            return
+        with self.pending_lock:
+            if self.pending and self.pending[0] is item:
+                self.pending.popleft()
+            left = len(self.pending)
+        self.backoff = 0.0
+        self.next_try = 0.0
+        if left:
+            self.wake.set()
+        elif self.recovered:
+            beep("stop")
+            n = len(self.recovered)
+            self.notify(f"اتصال برگشت ✓ {fa_num(n)} ضبط در صف به متن تبدیل شد. متن در کلیپ‌بورد است: جایی که "
+                        "می‌خواهید کلیک کنید و Ctrl+V بزنید (در تاریخچه هم هست).", force=True)
+        self.refresh_icon()
+
+    # ---------- connection check ----------
+    def run_doctor(self):
+        def work():
+            log("connection check started")
+            try:
+                works, report = doctor(self.cfg, self.net)
+            except Exception as e:
+                log(traceback.format_exc())
+                works, report = False, f"بررسی کامل نشد: {e}"
+            log("connection check: " + ("OK" if works else "FAILED") + " | "
+                + report.replace("\n", " | "))
+            if self.pending:
+                report += f"\n\n{fa_num(len(self.pending))} ضبط در صف است"
+                if works:
+                    report += " و همین الان فرستاده می‌شود."
+                    self.send_waiting_now()
+            # MB_ICONINFORMATION/WARNING | MB_TOPMOST | MB_SETFOREGROUND | right-to-left
+            flags = (0x40 if works else 0x30) | 0x40000 | 0x10000 | 0x80000 | 0x100000
+            user32.MessageBoxW(None, report, "Voice Typer - بررسی اتصال", flags)
+
+        self.notify("در حال بررسی اتصال...", force=True)
+        threading.Thread(target=work, daemon=True).start()
 
     # ---------- front ends ----------
     def run_tray(self):
@@ -1301,8 +1834,11 @@ class App:
         menu = pystray.Menu(
             item("فعال (کلیک روی آیکون = روشن/خاموش)", lambda: self.events.put(("toggle", 0)),
                  checked=lambda _: self.enabled, default=True),
-            item("ارسال دوباره‌ی آخرین ضبط ناموفق", lambda: self.events.put(("retry", 0)),
-                 enabled=lambda _: self.last_failed is not None),
+            item(lambda _: (f"ارسال ضبط‌های در صف ({fa_num(len(self.pending))})" if self.pending
+                            else "ضبطی در صف نیست"),
+                 lambda: self.events.put(("retry", 0)), enabled=lambda _: bool(self.pending)),
+            item("بررسی اتصال و رفع مشکل", lambda: self.run_doctor()),
+            pystray.Menu.SEPARATOR,
             item("تاریخچه‌ی متن‌ها", lambda: open_file(HISTORY_PATH)),
             item("کلمات من (words.txt)", lambda: open_file(WORDS_PATH)),
             item("تنظیمات (config.ini)", lambda: open_file(CONFIG_PATH)),
@@ -1333,6 +1869,7 @@ class App:
     def quit(self):
         log("quit")
         self.stopping = True
+        self.wake.set()
         self.hook.stop()
         if self.icon is not None:
             self.icon.stop()
@@ -1363,21 +1900,21 @@ def test_api(cfg, path):
         pcm = array.array("h", w.readframes(w.getnframes()))
     speech, loudest, floor, audio = prepare_audio(pcm, cfg)
     vocab, replacements = load_words()
-    opener, pool = make_opener(cfg), ModelPool(cfg["stt_models"])
+    net, pool = Net(cfg), ModelPool(cfg["stt_models"])
     t0 = time.monotonic()
-    raw, model = transcribe(to_wav(audio), cfg, opener, pool, whisper_prompt(cfg, vocab))
+    raw, model = transcribe(to_wav(audio), cfg, net, pool, whisper_prompt(cfg, vocab), PATIENCE)
     t1 = time.monotonic()
-    text, ai_model = ai_correct(raw, cfg, opener, ModelPool(cfg["ai_models"]), vocab)
+    text, ai_model = ai_correct(raw, cfg, net, ModelPool(cfg["ai_models"]), vocab)
     text = apply_replacements(text, replacements)
     print(f"speech {t1 - t0:.1f}s ({model}): {raw}")
     print(f"fixed  {time.monotonic() - t1:.1f}s ({ai_model or '-'}): {text}")
-    print(f"left today on speech models: {pool.summary()}")
+    print(f"left today on speech models: {pool.summary()} | went {route_label(net.good or '')}")
 
 
 def test_ai(cfg, text):
     vocab, replacements = load_words()
     t0 = time.monotonic()
-    out, model = ai_correct(text, cfg, make_opener(cfg), ModelPool(cfg["ai_models"]), vocab)
+    out, model = ai_correct(text, cfg, Net(cfg), ModelPool(cfg["ai_models"]), vocab)
     out = apply_replacements(out, replacements)
     print(f"{time.monotonic() - t0:.1f}s ({model or '-'}): {out}")
 
@@ -1401,7 +1938,27 @@ def selftest():
     secret = "test-" + uuid.uuid4().hex
     assert dpapi(dpapi(secret.encode(), protect=True), protect=False).decode() == secret
     assert sanitize_text("یک\r\nدو\tسه\u202eچهار\u200cها\x1b ") == "یک دو سهچهار\u200cها"
-    msg = "selftest OK: SendInput struct, keyboard hook, key encryption, text cleaning"
+    # network errors are told apart, so the user gets the right fix
+    assert network_kind(socket.gaierror(11001, "getaddrinfo failed"), "") == "dns"
+    assert network_kind(ConnectionRefusedError(10061, "refused"), "http://127.0.0.1:10808") == "proxy_down"
+    assert network_kind(OSError("Tunnel connection failed: 502 Bad Gateway"), "http://x") == "vpn_server"
+    assert network_kind(TimeoutError("timed out"), "") == "timeout"
+    assert ApiError("x", kind="dns").network and not ApiError("x", status=401, kind="auth").network
+    for kind in PROBLEMS:  # every notification fits a Windows balloon (~250 letters)
+        problem, fix = explain(ApiError("x", kind=kind, retry_after=600))
+        text = f"{problem} 30 ضبط در صف است؛ وقتی درست شد خودکار می‌فرستم (متن در کلیپ‌بورد).\nراه‌حل: {fix}"
+        assert len(text) <= 250, (kind, len(text))
+    # DNS down: the last known address of the API server is used
+    fake = "voice-typer-selftest.invalid"
+    _dns_hosts.add(fake)
+    _dns_known[fake] = ["127.0.0.1"]
+    try:
+        assert socket.getaddrinfo(fake, 443)[0][4][0] == "127.0.0.1"
+    finally:
+        _dns_hosts.discard(fake)
+        _dns_known.pop(fake, None)
+    msg = ("selftest OK: SendInput struct, keyboard hook, key encryption, text cleaning, "
+           "network error types, DNS fallback")
     try:
         make_icons()
         import pystray  # noqa: F401
@@ -1566,6 +2123,7 @@ def main():
     ap.add_argument("--test-api", metavar="WAV")
     ap.add_argument("--test-ai", metavar="TEXT")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--doctor", action="store_true", help="check the connection to the API and say how to fix it")
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--shortcuts", nargs="?", const="Desktop,Programs", metavar="PLACES",
                     help="create 'Voice Typer' shortcuts (default: Desktop,Programs = Start menu)")
@@ -1579,6 +2137,8 @@ def main():
     if args.list_devices:
         import sounddevice as sd
         return print(sd.query_devices())
+    if args.doctor:
+        return print(doctor(load_config())[1])
     if args.test_mic or args.test_api or args.test_ai:
         cfg = load_config()
         if args.test_mic:
